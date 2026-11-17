@@ -8,9 +8,9 @@ quadratic polynomials.
 """
 
 from hogs.fitting import FitConfig, fit, fit_batch, render, render_batch
-from hogs.metrics import evaluate
+from hogs.metrics import evaluate, evaluate_batch
 from hogs.splats import frame
 from hogs.voxelizer import unflatten, voxelize, voxelize_batch
 
-__all__ = ["FitConfig", "evaluate", "fit", "fit_batch", "frame", "render", "render_batch", "unflatten", "voxelize",
-           "voxelize_batch"]
+__all__ = ["FitConfig", "evaluate", "evaluate_batch", "fit", "fit_batch", "frame", "render", "render_batch",
+           "unflatten", "voxelize", "voxelize_batch"]

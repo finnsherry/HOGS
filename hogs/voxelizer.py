@@ -1,24 +1,8 @@
-"""Differentiable voxelisation of splats: Gaussians times quadratic polynomials, with Triton kernels.
+"""
+voxelizer
+=========
 
-A splat with mean p, frame A (covariance A A^T) and coefficients (c, b, H) in that frame is
-    f(x) = (c + b^T y + sum_jk H_jk (y_j y_k - delta_jk)) exp(-|y|^2 / 2),    y = A^-1 (x - p),
-see hogs.splats. In world coordinates this is a quadratic in d = x - p times a Gaussian, and this
-form survives convolution with the voxel box (approximated by a Gaussian with covariance
-D = diag(spacing^2 / 12)) exactly, since y_j g = -d/dy_j g and (y_j y_k - delta_jk) g = d^2/dy_j dy_k g:
-with P = (A A^T + D)^-1 and W = A^T P, the convolved profile is
-    sqrt(det A A^T / det(A A^T + D)) (c + b^T W d + d^T W^T H W d - tr(H W A)) exp(-d^T P d / 2).
-
-The same holds in 2D, with pixels instead of voxels.
-
-Each splat is one Triton program, which visits the voxels in its bounding box, adds to them
-atomically in the forward pass, and sums its gradients (hand-written) in the backward pass. A batch
-of grids, each with its own shape and spacing, is rendered in one launch: each splat carries the
-index of its grid, and the grids are stored one after another in one flat buffer. The
-kernels are 3D; a 2D image is rendered as a slab of one voxel, with every splat centred in it and
-flat along it (so d_z = 0, and the z entries of P, b and K are 0 apart from P_zz). The box
-correction and everything else is computed in 2D before that lift, so it is exact.
-Coordinates are in mm and ordered (z, y, x) (or (y, x)) like the arrays, with the grid's corner at
-the origin, so voxel (i, j, k) has its centre at ((i, j, k) + 0.5) * spacing.
+Differentiable voxelisation of splats: Gaussians times quadratic polynomials, with Triton kernels.
 """
 
 import math
@@ -229,8 +213,10 @@ def voxelize_batch(means, A, coef, batch, shapes, spacings, box=True, truncate=3
     """Evaluate the (unclamped) sums of the splats on a batch of grids, differentiably, in d = 2 or
     3 dimensions; return them flattened and concatenated (see `unflatten`).
 
-    Splat i belongs to grid batch[i] (N,), which has shape shapes[batch[i]] (d ints) and spacing
-    spacings[batch[i]] (mm; spacings is (B, d)). `means` (N, d), `A` (N, d, d) the frames and
+    Splat i belongs to grid batch[i] (N,), which has shape shapes[batch[i]] and spacing
+    spacings[batch[i]] (mm); shapes (ints) and spacings are (B, d), as tensors or nested sequences
+    (pass tensors on the device when calling this repeatedly with many grids: converting long lists
+    takes time). `means` (N, d), `A` (N, d, d) the frames and
     `coef` (N, n_coefficients(d)) the coefficients (c, b, upper triangle of H) in them. With `box`,
     each voxel holds the sum's mean over the voxel instead of the value at its centre. Splats are
     cut off at `truncate` Mahalanobis distance. If all b and H are 0, pass order=0 to skip them.
@@ -252,27 +238,26 @@ def voxelize_batch(means, A, coef, batch, shapes, spacings, box=True, truncate=3
     c0 = c - (H * mm(W, A)).sum((-2, -1))[:, None]       # tr(H) without the box
     lin = (W * b[:, :, None]).sum(1)
 
+    shapes = torch.as_tensor(shapes, dtype=torch.long, device=means.device).reshape(-1, d)
     with torch.no_grad():
-        n = torch.tensor(shapes, device=means.device).reshape(-1, d)[batch]
+        n = shapes[batch]
         ext = truncate * torch.sqrt(torch.diagonal(cov, dim1=-2, dim2=-1))
         lo = torch.ceil((means - ext) / spacing - 0.5).long().clamp_min(0)
         size = (torch.minimum(torch.floor((means + ext) / spacing - 0.5).long(), n - 1) - lo + 1).clamp_min(0)
-    grids = [tuple(s) for s in shapes]
     if d == 2:   # lift to slabs of one voxel (of thickness 1), with the splats centred in them and flat
         means = F.pad(means, (1, 0), value=0.5)
         prec = F.pad(prec, (1, 0, 1, 0)) + torch.diag(torch.tensor([1.0, 0.0, 0.0], device=prec.device))
         K, lin = F.pad(K, (1, 0, 1, 0)), F.pad(lin, (1, 0))
         lo, size = F.pad(lo, (1, 0)), F.pad(size, (1, 0), value=1)
         spacings = F.pad(spacings, (1, 0), value=1.0)
-        grids = [(1, *s) for s in grids]
-    sizes = torch.tensor([math.prod(s) for s in grids], dtype=torch.long)
-    offsets = torch.cumsum(sizes, 0) - sizes
-    grid = torch.stack([offsets, torch.tensor([s[1] for s in grids]), torch.tensor([s[2] for s in grids])], -1)
+        shapes = F.pad(shapes, (1, 0), value=1)
+    sizes = shapes.prod(1)
+    grid = torch.stack([torch.cumsum(sizes, 0) - sizes, shapes[:, 1], shapes[:, 2]], -1)   # offset, ny, nx
     U = upper(3)
     poly = scale * torch.cat([c0, lin, K[:, *U]], -1)
     return _Voxelize.apply(means.contiguous(), prec[:, *U].contiguous(), poly.contiguous(),
                            torch.cat([lo, size, batch[:, None]], -1).int().contiguous(),
-                           grid.to(means.device).contiguous(), spacings.contiguous(), int(sizes.sum()),
+                           grid.contiguous(), spacings.contiguous(), int(sizes.sum()),
                            truncate ** 2, order > 0)
 
 

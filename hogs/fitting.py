@@ -1,34 +1,11 @@
-"""Fit a volume (3D) or image (2D) with a fixed number of higher order Gaussian splats (see
+"""
+fitting
+=======
+
+Fit a volume (3D) or image (2D) with a fixed number of higher order Gaussian splats (see
 hogs.splats). `fit` returns the splats and the fit's statistics as a dict of arrays, with the
 `FitConfig` it used; `render` renders it. The dimension is that of the data; below, "voxel" also
 means pixel.
-
-The volume u >= 0 is fitted as max(0, sum of the splats), by comparing it directly with the
-voxels (no projections). Coordinates are in mm and ordered (z, y, x) (or (y, x)) like the arrays,
-with the volume's corner at the origin, so voxel (i, j, k) has its centre at
-((i, j, k) + 0.5) * spacing.
-Coarse voxels are box averages, so by default the splats are compared to the data after the box
-convolution (see hogs.voxelizer).
-
-Placement is adaptive but the count is fixed and the initialisation deterministic (the fit
-itself is not quite: the voxelizer's atomic adds sum in a varying order, so runs differ in the last
-bits and drift apart a little over the iterations):
-  1. Splat centres are drawn by systematic sampling (evenly spaced quantiles of the cumulative sum
-     over voxels in C order) of the weights u / mean(u) + edge_weight * |grad u| / mean(|grad u|),
-     so dense and high-contrast regions get more splats and empty space none.
-  2. Each starts isotropic, with sigma = sigma_init * its mean distance to 3 nearest neighbours,
-     c that makes a lattice at that spacing sum to u, and b = H = 0.
-  3. The coefficients are fitted alone for `coefficient_iters`, then all parameters together.
-     Every `relocate_every` iterations, splats whose coefficients have dropped below
-     `dead_threshold` (in norm) move to where the fit is off, by systematic sampling of
-     |residual|, with c = residual (as in 3DGS-MCMC, which keeps the count fixed instead of cloning
-     and pruning), and their Adam state reset (first moments to 0, second moments to the median
-     over the other splats, so that their first steps are not inflated).
-The loss is the MSE of the clamped sum, except that where u > 0 the unclamped sum is used, so
-that a negative sum there still gets a gradient, and that where u = 0 a negative sum costs
-negative_weight times its square. Without that, a few percent of the mass would be negative, where
-u = 0, so the volume would not be the plain sum of its splats. Each fit reports the negative mass
-as a fraction of the positive one.
 """
 
 import json
@@ -39,7 +16,7 @@ from dataclasses import asdict, dataclass, field
 import numpy as np
 import torch
 
-from hogs.metrics import evaluate
+from hogs.metrics import evaluate, evaluate_batch
 from hogs.splats import Decoder, fields, join_raw, order_mask, split_raw
 from hogs.voxelizer import unflatten, voxelize, voxelize_batch
 
@@ -104,10 +81,10 @@ def init_raw(u, decoder, n, edge_weight, sigma_init):
     c = u.reshape(-1)[idx] / ((2 * math.pi * sigma_init ** 2) ** (d / 2))
 
     raw = torch.zeros(n, sum(fields(d).values()), device=u.device)
-    p = split_raw(raw, d)                                    # views into raw
+    p = split_raw(raw, d)
     p["means"][:] = vox
     p["scales"][:] = decoder.raw_scale(sigma)[:, None]
-    p["rotations"][:, 0] = 1.0                               # the identity
+    p["rotations"][:, 0] = 1.0
     p["coefficients"][:, 0] = c
     return raw
 
@@ -146,8 +123,6 @@ def relocate(params, opt, us, recs, decoders, config):
         return 0
     moved = torch.cat(moved)
 
-    # Adam's step count is large by now, so zeroed moments would get no bias correction and make the
-    # first steps several times the lr: the second moments get the median over the other splats.
     revived = torch.zeros(len(params["means"]), dtype=torch.bool, device=moved.device)
     revived[moved] = True
     for p in params.values():
@@ -182,14 +157,15 @@ def fit_batch(us, spacings, config=FitConfig(), log=print, log_every=100):
             raise ValueError(f"the images must all be 2D or all 3D, with a spacing per axis: got shape "
                              f"{tuple(u.shape)}, spacing {spacing}")
     t0 = time.time()
-    torch.cuda.empty_cache()   # else memory cached by earlier work counts as reserved
+    torch.cuda.empty_cache()
     torch.cuda.reset_peak_memory_stats(device)
     spacings = torch.stack([torch.as_tensor(s, dtype=torch.float32) for s in spacings]).to(device)
     shapes = [tuple(u.shape) for u in us]
+    shape_table = torch.tensor(shapes, device=device)
     n = config.n_splats
     batch = torch.arange(B, device=device).repeat_interleave(n)
     decoders = [Decoder(s, config.sigma_min, config.sigma_max, config.order) for s in spacings]
-    decoder = Decoder(spacings[batch], config.sigma_min, config.sigma_max, config.order)   # all splats
+    decoder = Decoder(spacings[batch], config.sigma_min, config.sigma_max, config.order)
     box = not config.point_sample
     u = torch.cat([x.reshape(-1) for x in us])
     body = u > 0
@@ -201,8 +177,8 @@ def fit_batch(us, spacings, config=FitConfig(), log=print, log_every=100):
                coefficients=config.lr_coefficients)
 
     def render_params(params):
-        return voxelize_batch(*decoder(join_raw(params)), batch, shapes, spacings, box=box, truncate=config.truncate,
-                              order=config.order)
+        return voxelize_batch(*decoder(join_raw(params)), batch, shape_table, spacings, box=box,
+                              truncate=config.truncate, order=config.order)
 
     def run(trainable, iters, stage, relocating):
         opt = torch.optim.Adam([{"params": [params[k]], "lr": lrs[k]} for k in trainable])
@@ -210,7 +186,7 @@ def fit_batch(us, spacings, config=FitConfig(), log=print, log_every=100):
         t0, moved = time.time(), 0
         for it in range(1, iters + 1):
             rec = render_params(params)
-            loss = (weight * error(rec, u, body, config.negative_weight).square()).sum()   # sum of the MSEs
+            loss = (weight * error(rec, u, body, config.negative_weight).square()).sum()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
@@ -227,24 +203,31 @@ def fit_batch(us, spacings, config=FitConfig(), log=print, log_every=100):
 
     with torch.no_grad():
         means, frames, coef = decoder(join_raw(params))
-        recs = unflatten(render_params(params), shapes)
-    torch.cuda.synchronize(device)
-    fit_time = time.time() - t0
-    peak_mem = torch.cuda.max_memory_reserved(device) / 2 ** 20
+        rec = render_params(params)
+        torch.cuda.synchronize(device)
+        fit_time = time.time() - t0
+        peak_mem = torch.cuda.max_memory_reserved(device) / 2 ** 20
+
+        # Per image, computed for the whole batch at once.
+        image = torch.arange(B, device=device).repeat_interleave(shape_table.prod(1))
+        mass = lambda x: torch.zeros(B, device=device).index_add_(0, image, x)
+        negative = mass(-rec.clamp(max=0)) / mass(rec.clamp(min=0))
+        dead = (coef.norm(dim=-1) < config.dead_threshold).float().reshape(B, n).mean(1)
+        recs = unflatten(rec.clamp_(min=0), shapes)
+        if len(set(shapes)) == 1 and u.numel() <= 2 ** 24:
+            metrics = evaluate_batch(torch.stack(recs), torch.stack(us))
+            metrics = [{k: float(v[b]) for k, v in metrics.items()} for b in range(B)]
+        else:
+            metrics = [evaluate(r, x) for r, x in zip(recs, us)]
 
     np_ = lambda t: t.cpu().numpy()
-    results = []
-    for b, (x, rec) in enumerate(zip(us, recs)):
-        rows = slice(b * n, (b + 1) * n)
-        negative = (-rec.clamp(max=0)).sum().item() / rec.clamp(min=0).sum().item()
-        results.append(dict(
-            means=np_(means[rows]), frames=np_(frames[rows]), coefficients=np_(coef[rows]),
-            order=config.order, truncate=config.truncate, box=box, shape=np.array(x.shape), spacing=np_(spacings[b]),
-            batch_size=B, time_s=fit_time, peak_mem_mib=peak_mem, **evaluate(rec.clamp_min(0), x),
-            dead_fraction=(coef[rows].norm(dim=-1) < config.dead_threshold).float().mean().item(),
-            negative_fraction=negative, config=json.dumps(asdict(config)),
-        ))
-    return results
+    means, frames, coef, spacings, negative, dead = map(np_, (means, frames, coef, spacings, negative, dead))
+    config_json = json.dumps(asdict(config))
+    return [dict(means=means[b * n:(b + 1) * n], frames=frames[b * n:(b + 1) * n], coefficients=coef[b * n:(b + 1) * n],
+                 order=config.order, truncate=config.truncate, box=box, shape=np.array(shapes[b]), spacing=spacings[b],
+                 batch_size=B, time_s=fit_time, peak_mem_mib=peak_mem, **metrics[b], dead_fraction=float(dead[b]),
+                 negative_fraction=float(negative[b]), config=config_json)
+            for b in range(B)]
 
 
 @torch.no_grad()

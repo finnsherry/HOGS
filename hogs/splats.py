@@ -1,24 +1,8 @@
-"""Higher order Gaussian splats and their parametrisation, in d = 2 or 3 dimensions.
+"""
+splats
+======
 
-A splat is a standard profile placed by an element (p, A) of Aff+(R^d):
-    f(x) = (c + b^T y + sum_jk H_jk (y_j y_k - delta_jk)) exp(-|y|^2 / 2),    y = A^-1 (x - p),
-with H symmetric: a standard normal times a quadratic in Hermite form, i.e. a combination of the
-normal and its first and second derivatives (1 + d + d (d + 1) / 2 coefficients (c, b, upper
-triangle of H): 10 in 3D, 6 in 2D). With `order` < 2 the higher coefficients are 0 (order 0: plain
-Gaussians). A volume (or image) u is modelled as the sum of its splats, clamped at 0.
-
-Rotating a splat's frame, A -> A Q with Q in SO(d), gives the same function with coefficients
-(c, Q^T b, Q^T H Q), see `regauge`.
-
-Raw parameters, per splat (20 in 3D, 12 in 2D), as optimised by hogs.fitting:
-    p     = raw_mean * spacing                                       (raw_mean in voxels)
-    A     = R(r) diag(sigma), with
-    sigma = sigma_min + (sigma_max - sigma_min) * sigmoid(raw_scale) (mm)
-    r     = raw_rotation / |raw_rotation|, a unit quaternion (w, v) with v along axes 0, 1, 2 in 3D,
-            a unit complex number (cos t, sin t) in 2D; (1, 0, ...) is the identity
-    (c, b, upper triangle of H) = raw_coef
-The bounds on sigma keep splats from getting thinner than the voxels resolve or so wide that
-their bounding boxes get expensive.
+Higher order Gaussian splats and their parametrisation, in d = 2 or 3 dimensions.
 """
 
 from dataclasses import dataclass

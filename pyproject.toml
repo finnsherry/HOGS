@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hogs"
+version = "0.1.0"
+description = "Higher order Gaussian splatting: volumes as sums of Gaussians times quadratic polynomials"
+requires-python = ">=3.10"
+dependencies = ["numpy", "torch", "triton"]
+
+[project.optional-dependencies]
+experiments = ["jupyter", "matplotlib"]
+test = ["pytest"]
+
+[tool.setuptools.packages.find]
+include = ["hogs*"]

@@ -5,3 +5,8 @@ __pycache__/
 build/
 dist/
 tests/
+output/
+
+coarse
+fine
+masks

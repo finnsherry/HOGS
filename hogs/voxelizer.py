@@ -11,7 +11,9 @@ with P = (A A^T + D)^-1 and W = A^T P, the convolved profile is
 The same holds in 2D, with pixels instead of voxels.
 
 Each splat is one Triton program, which visits the voxels in its bounding box, adds to them
-atomically in the forward pass, and sums its gradients (hand-written) in the backward pass. The
+atomically in the forward pass, and sums its gradients (hand-written) in the backward pass. A batch
+of grids, each with its own shape and spacing, is rendered in one launch: each splat carries the
+index of its grid, and the grids are stored one after another in one flat buffer. The
 kernels are 3D; a 2D image is rendered as a slab of one voxel, with every splat centred in it and
 flat along it (so d_z = 0, and the z entries of P, b and K are 0 apart from P_zz). The box
 correction and everything else is computed in 2D before that lift, so it is exact.
@@ -19,6 +21,7 @@ Coordinates are in mm and ordered (z, y, x) (or (y, x)) like the arrays, with th
 the origin, so voxel (i, j, k) has its centre at ((i, j, k) + 0.5) * spacing.
 """
 
+import math
 import os
 
 import torch
@@ -64,9 +67,18 @@ def _gaussian_terms(g, mean_ptr, prec_ptr, poly_ptr, box_ptr):
     mz, my, mx = tl.load(mean_ptr + 3 * g), tl.load(mean_ptr + 3 * g + 1), tl.load(mean_ptr + 3 * g + 2)
     p00, p01, p02 = tl.load(prec_ptr + 6 * g), tl.load(prec_ptr + 6 * g + 1), tl.load(prec_ptr + 6 * g + 2)
     p11, p12, p22 = tl.load(prec_ptr + 6 * g + 3), tl.load(prec_ptr + 6 * g + 4), tl.load(prec_ptr + 6 * g + 5)
-    lz, ly, lx = tl.load(box_ptr + 6 * g), tl.load(box_ptr + 6 * g + 1), tl.load(box_ptr + 6 * g + 2)
-    sz, sy, sx = tl.load(box_ptr + 6 * g + 3), tl.load(box_ptr + 6 * g + 4), tl.load(box_ptr + 6 * g + 5)
+    lz, ly, lx = tl.load(box_ptr + 7 * g), tl.load(box_ptr + 7 * g + 1), tl.load(box_ptr + 7 * g + 2)
+    sz, sy, sx = tl.load(box_ptr + 7 * g + 3), tl.load(box_ptr + 7 * g + 4), tl.load(box_ptr + 7 * g + 5)
     return mz, my, mx, p00, p01, p02, p11, p12, p22, tl.load(poly_ptr + 10 * g), lz, ly, lx, sz, sy, sx
+
+
+@triton.jit
+def _grid_terms(g, box_ptr, grid_ptr, spacing_ptr):
+    """The splat's grid: its offset in the flat output, (ny, nx) and spacing (hz, hy, hx)."""
+    b = tl.load(box_ptr + 7 * g + 6)
+    offset, ny, nx = tl.load(grid_ptr + 3 * b), tl.load(grid_ptr + 3 * b + 1), tl.load(grid_ptr + 3 * b + 2)
+    hz, hy, hx = tl.load(spacing_ptr + 3 * b), tl.load(spacing_ptr + 3 * b + 1), tl.load(spacing_ptr + 3 * b + 2)
+    return offset, ny, nx, hz, hy, hx
 
 
 @triton.jit
@@ -78,7 +90,7 @@ def _poly_terms(g, poly_ptr):
 
 
 @triton.jit
-def _voxel_offsets(start, lz, ly, lx, sy, sx, mz, my, mx, hz, hy, hx, ny, nx, BLOCK: tl.constexpr):
+def _voxel_offsets(start, lz, ly, lx, sy, sx, mz, my, mx, hz, hy, hx, offset, ny, nx, BLOCK: tl.constexpr):
     k = start + tl.arange(0, BLOCK)
     iz = lz + k // (sy * sx)
     iy = ly + (k % (sy * sx)) // sx
@@ -86,20 +98,21 @@ def _voxel_offsets(start, lz, ly, lx, sy, sx, mz, my, mx, hz, hy, hx, ny, nx, BL
     dz = (iz.to(tl.float32) + 0.5) * hz - mz
     dy = (iy.to(tl.float32) + 0.5) * hy - my
     dx = (ix.to(tl.float32) + 0.5) * hx - mx
-    return k, (iz * ny + iy) * nx + ix, dz, dy, dx
+    return k, offset + (iz * ny + iy) * nx + ix, dz, dy, dx
 
 
 @triton.jit
-def _voxelize_fwd(mean_ptr, prec_ptr, poly_ptr, box_ptr, out_ptr, ny, nx, hz, hy, hx, cutoff,
+def _voxelize_fwd(mean_ptr, prec_ptr, poly_ptr, box_ptr, grid_ptr, spacing_ptr, out_ptr, cutoff,
                   POLY: tl.constexpr, BLOCK: tl.constexpr):
     g = tl.program_id(0)
     mz, my, mx, p00, p01, p02, p11, p12, p22, c0, lz, ly, lx, sz, sy, sx = \
         _gaussian_terms(g, mean_ptr, prec_ptr, poly_ptr, box_ptr)
+    offset, ny, nx, hz, hy, hx = _grid_terms(g, box_ptr, grid_ptr, spacing_ptr)
     if POLY:
         bz, by, bx, k00, k01, k02, k11, k12, k22 = _poly_terms(g, poly_ptr)
     nvox = sz * sy * sx
     for start in range(0, nvox, BLOCK):
-        k, idx, dz, dy, dx = _voxel_offsets(start, lz, ly, lx, sy, sx, mz, my, mx, hz, hy, hx, ny, nx, BLOCK)
+        k, idx, dz, dy, dx = _voxel_offsets(start, lz, ly, lx, sy, sx, mz, my, mx, hz, hy, hx, offset, ny, nx, BLOCK)
         q = p00 * dz * dz + p11 * dy * dy + p22 * dx * dx + 2 * (p01 * dz * dy + p02 * dz * dx + p12 * dy * dx)
         mask = (k < nvox) & (q < cutoff)
         if POLY:
@@ -111,11 +124,12 @@ def _voxelize_fwd(mean_ptr, prec_ptr, poly_ptr, box_ptr, out_ptr, ny, nx, hz, hy
 
 
 @triton.jit
-def _voxelize_bwd(mean_ptr, prec_ptr, poly_ptr, box_ptr, gout_ptr, gmean_ptr, gprec_ptr, gpoly_ptr,
-                  ny, nx, hz, hy, hx, cutoff, POLY: tl.constexpr, BLOCK: tl.constexpr):
+def _voxelize_bwd(mean_ptr, prec_ptr, poly_ptr, box_ptr, grid_ptr, spacing_ptr, gout_ptr, gmean_ptr, gprec_ptr,
+                  gpoly_ptr, cutoff, POLY: tl.constexpr, BLOCK: tl.constexpr):
     g = tl.program_id(0)
     mz, my, mx, p00, p01, p02, p11, p12, p22, c0, lz, ly, lx, sz, sy, sx = \
         _gaussian_terms(g, mean_ptr, prec_ptr, poly_ptr, box_ptr)
+    offset, ny, nx, hz, hy, hx = _grid_terms(g, box_ptr, grid_ptr, spacing_ptr)
     if POLY:
         bz, by, bx, k00, k01, k02, k11, k12, k22 = _poly_terms(g, poly_ptr)
     nvox = sz * sy * sx
@@ -125,7 +139,7 @@ def _voxelize_bwd(mean_ptr, prec_ptr, poly_ptr, box_ptr, gout_ptr, gmean_ptr, gp
     gk00, gk01, gk02, gk11, gk12, gk22 = zero, zero, zero, zero, zero, zero
     g00, g01, g02, g11, g12, g22 = zero, zero, zero, zero, zero, zero
     for start in range(0, nvox, BLOCK):
-        k, idx, dz, dy, dx = _voxel_offsets(start, lz, ly, lx, sy, sx, mz, my, mx, hz, hy, hx, ny, nx, BLOCK)
+        k, idx, dz, dy, dx = _voxel_offsets(start, lz, ly, lx, sy, sx, mz, my, mx, hz, hy, hx, offset, ny, nx, BLOCK)
         pdz = p00 * dz + p01 * dy + p02 * dx
         pdy = p01 * dz + p11 * dy + p12 * dx
         pdx = p02 * dz + p12 * dy + p22 * dx
@@ -184,47 +198,51 @@ def _voxelize_bwd(mean_ptr, prec_ptr, poly_ptr, box_ptr, gout_ptr, gmean_ptr, gp
 
 
 class _Voxelize(torch.autograd.Function):
-    """Sum of (c + b^T d + d^T K d) exp(-1/2 d^T P d) over voxel centres d = x - mean.
+    """Sum of (c + b^T d + d^T K d) exp(-1/2 d^T P d) over voxel centres d = x - mean, on a batch
+    of 3D grids stored one after another in a flat buffer of `total` voxels.
 
     P is given as its upper triangle (N, 6), poly as (c, b (3), upper triangle of K (6)) (N, 10).
-    Each splat only visits the voxels in its box (lo (3), size (3)), and only those with
-    d^T P d < cutoff. Without `poly`, b and K are ignored (and get no gradient).
+    Each splat only visits the voxels in its box (lo (3), size (3), grid index) (N, 7), and only
+    those with d^T P d < cutoff. Grid b starts at grid[b, 0] in the buffer, has (ny, nx) =
+    grid[b, 1:] and spacing[b] (3). Without `poly`, b and K are ignored (and get no gradient).
     """
 
     @staticmethod
-    def forward(ctx, means, prec6, poly, box, shape, spacing, cutoff, use_poly):
-        out = torch.zeros(shape, device=means.device, dtype=torch.float32)
-        _voxelize_fwd[(len(means),)](means, prec6, poly, box, out, shape[1], shape[2], *spacing, cutoff,
-                                     POLY=use_poly, BLOCK=BLOCK)
-        ctx.save_for_backward(means, prec6, poly, box)
-        ctx.args = shape, spacing, cutoff, use_poly
+    def forward(ctx, means, prec6, poly, box, grid, spacing, total, cutoff, use_poly):
+        out = torch.zeros(total, device=means.device, dtype=torch.float32)
+        _voxelize_fwd[(len(means),)](means, prec6, poly, box, grid, spacing, out, cutoff, POLY=use_poly, BLOCK=BLOCK)
+        ctx.save_for_backward(means, prec6, poly, box, grid, spacing)
+        ctx.args = cutoff, use_poly
         return out
 
     @staticmethod
     def backward(ctx, gout):
-        means, prec6, poly, box = ctx.saved_tensors
-        shape, spacing, cutoff, use_poly = ctx.args
+        means, prec6, poly, box, grid, spacing = ctx.saved_tensors
+        cutoff, use_poly = ctx.args
         gmean, gprec, gpoly = torch.empty_like(means), torch.empty_like(prec6), torch.zeros_like(poly)
-        _voxelize_bwd[(len(means),)](means, prec6, poly, box, gout.contiguous(), gmean, gprec, gpoly,
-                                     shape[1], shape[2], *spacing, cutoff, POLY=use_poly, BLOCK=BLOCK)
-        return gmean, gprec, gpoly, None, None, None, None, None
+        _voxelize_bwd[(len(means),)](means, prec6, poly, box, grid, spacing, gout.contiguous(), gmean, gprec, gpoly,
+                                     cutoff, POLY=use_poly, BLOCK=BLOCK)
+        return gmean, gprec, gpoly, None, None, None, None, None, None
 
 
-def voxelize(means, A, coef, shape, spacing, box=True, truncate=3.0, order=2):
-    """Evaluate the (unclamped) sum of the splats on a grid of `shape` and `spacing` (mm, a tensor),
-    differentiably, in d = 2 or 3 dimensions.
+def voxelize_batch(means, A, coef, batch, shapes, spacings, box=True, truncate=3.0, order=2):
+    """Evaluate the (unclamped) sums of the splats on a batch of grids, differentiably, in d = 2 or
+    3 dimensions; return them flattened and concatenated (see `unflatten`).
 
-    `means` (N, d), `A` (N, d, d) the frames and `coef` (N, n_coefficients(d)) the coefficients
-    (c, b, upper triangle of H) in them. With `box`, each voxel holds the sum's mean over the voxel
-    instead of the value at its centre. Splats are cut off at `truncate` Mahalanobis distance. If
-    all b and H are 0, pass order=0 to skip them.
+    Splat i belongs to grid batch[i] (N,), which has shape shapes[batch[i]] (d ints) and spacing
+    spacings[batch[i]] (mm; spacings is (B, d)). `means` (N, d), `A` (N, d, d) the frames and
+    `coef` (N, n_coefficients(d)) the coefficients (c, b, upper triangle of H) in them. With `box`,
+    each voxel holds the sum's mean over the voxel instead of the value at its centre. Splats are
+    cut off at `truncate` Mahalanobis distance. If all b and H are 0, pass order=0 to skip them.
     """
     d = means.shape[-1]
+    spacings = torch.as_tensor(spacings, dtype=torch.float32, device=means.device).reshape(-1, d)
+    spacing = spacings[batch]                            # per splat
     cov = mm(A, A.mT)
     scale = torch.ones(len(A), 1, device=A.device)
     if box:
         det = torch.linalg.det(cov)
-        cov = cov + torch.diag(spacing ** 2 / 12)
+        cov = cov + torch.diag_embed(spacing ** 2 / 12)
         scale = torch.sqrt(det / torch.linalg.det(cov))[:, None]
     prec = torch.linalg.inv(cov)
     W = mm(A.mT, prec)                                   # A^-1 without the box
@@ -235,20 +253,37 @@ def voxelize(means, A, coef, shape, spacing, box=True, truncate=3.0, order=2):
     lin = (W * b[:, :, None]).sum(1)
 
     with torch.no_grad():
-        n = torch.tensor(shape, device=means.device)
+        n = torch.tensor(shapes, device=means.device).reshape(-1, d)[batch]
         ext = truncate * torch.sqrt(torch.diagonal(cov, dim1=-2, dim2=-1))
         lo = torch.ceil((means - ext) / spacing - 0.5).long().clamp_min(0)
         size = (torch.minimum(torch.floor((means + ext) / spacing - 0.5).long(), n - 1) - lo + 1).clamp_min(0)
-    if d == 2:   # lift to a slab of one voxel (of thickness 1), with the splats centred in it and flat
+    grids = [tuple(s) for s in shapes]
+    if d == 2:   # lift to slabs of one voxel (of thickness 1), with the splats centred in them and flat
         means = F.pad(means, (1, 0), value=0.5)
         prec = F.pad(prec, (1, 0, 1, 0)) + torch.diag(torch.tensor([1.0, 0.0, 0.0], device=prec.device))
         K, lin = F.pad(K, (1, 0, 1, 0)), F.pad(lin, (1, 0))
         lo, size = F.pad(lo, (1, 0)), F.pad(size, (1, 0), value=1)
-        spacing = F.pad(spacing, (1, 0), value=1.0)
+        spacings = F.pad(spacings, (1, 0), value=1.0)
+        grids = [(1, *s) for s in grids]
+    sizes = torch.tensor([math.prod(s) for s in grids], dtype=torch.long)
+    offsets = torch.cumsum(sizes, 0) - sizes
+    grid = torch.stack([offsets, torch.tensor([s[1] for s in grids]), torch.tensor([s[2] for s in grids])], -1)
     U = upper(3)
     poly = scale * torch.cat([c0, lin, K[:, *U]], -1)
-    grid = tuple(shape) if d == 3 else (1, *shape)
-    out = _Voxelize.apply(means.contiguous(), prec[:, *U].contiguous(), poly.contiguous(),
-                          torch.cat([lo, size], -1).int().contiguous(), grid, tuple(spacing.tolist()),
-                          truncate ** 2, order > 0)
-    return out.reshape(shape)
+    return _Voxelize.apply(means.contiguous(), prec[:, *U].contiguous(), poly.contiguous(),
+                           torch.cat([lo, size, batch[:, None]], -1).int().contiguous(),
+                           grid.to(means.device).contiguous(), spacings.contiguous(), int(sizes.sum()),
+                           truncate ** 2, order > 0)
+
+
+def unflatten(flat, shapes):
+    """The grids (views) of a flat batch (see `voxelize_batch`) of the given shapes."""
+    return [x.view(s) for x, s in zip(flat.split([math.prod(s) for s in shapes]), shapes)]
+
+
+def voxelize(means, A, coef, shape, spacing, box=True, truncate=3.0, order=2):
+    """Evaluate the (unclamped) sum of the splats on one grid of `shape` and `spacing` (mm),
+    differentiably, in d = 2 or 3 dimensions; see `voxelize_batch`."""
+    batch = torch.zeros(len(means), dtype=torch.long, device=means.device)
+    return voxelize_batch(means, A, coef, batch, [shape], spacing, box=box, truncate=truncate,
+                          order=order).view(tuple(shape))

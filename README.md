@@ -37,9 +37,10 @@ print(hogs.evaluate(rec, u))
 | Function | Description |
 | -------- | ----------- |
 | `hogs.fit(u, spacing, config)` | Fit splats to a nonnegative volume or image `u` with voxel `spacing` (mm, one value per axis); the dimension is taken from `u`. Returns the splats (`means`, `frames`, `coefficients`) and fit statistics as a dict of numpy arrays, ready for `np.savez`. |
+| `hogs.fit_batch(us, spacings, config)` | Fit a list of volumes or images (all 2D or all 3D, shapes and spacings may differ) at once, as independent fits; returns a list of results like `fit`. Much faster for many small images. |
 | `hogs.FitConfig` | Fitting parameters: number of splats, polynomial `order` (0: plain Gaussians, 1 or 2), learning rates, relocation of dead splats, etc. |
-| `hogs.render(splats, device)` | Render a fit on a voxel grid, by default the one it was fitted on. |
-| `hogs.voxelize(means, frames, coefficients, shape, spacing)` | Differentiable evaluation of a sum of splats on a voxel grid, optionally averaged over each voxel. |
+| `hogs.render(splats, device)` | Render a fit on a voxel grid, by default the one it was fitted on. `hogs.render_batch` renders a list of fits at once. |
+| `hogs.voxelize(means, frames, coefficients, shape, spacing)` | Differentiable evaluation of a sum of splats on a voxel grid, optionally averaged over each voxel. `hogs.voxelize_batch` does the same for a batch of grids, with a grid index per splat. |
 | `hogs.evaluate(rec, u)` | RMSE, PSNR and SSIM of a reconstruction. |
 
 Coordinates are in mm and ordered (z, y, x), or (y, x) in 2D, like the arrays, with the grid's corner at the origin.

@@ -80,7 +80,8 @@ def join_raw(params):
 
 @dataclass
 class Decoder:
-    """Raw parameters -> splats, with what stays fixed during a fit."""
+    """Raw parameters -> splats, with what stays fixed during a fit. `spacing` is (d,), or (N, d):
+    one per splat, for a batch of grids."""
     spacing: torch.Tensor
     sigma_min: float
     sigma_max: float
@@ -88,7 +89,7 @@ class Decoder:
 
     @property
     def d(self):
-        return len(self.spacing)
+        return self.spacing.shape[-1]
 
     def scale(self, raw):
         """Splat scales (mm) from raw ones."""

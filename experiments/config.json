@@ -31,5 +31,11 @@
         "fit": {
             "sigma_max": 5.0
         }
+    },
+    "3D_Pancreas-CT": {
+        "dataset": "Pancreas-CT",
+        "n_volumes": null,
+        "n_splats": [2500, 5000, 10000, 20000],
+        "n_examples": 2
     }
 }

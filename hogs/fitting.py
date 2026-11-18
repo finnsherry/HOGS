@@ -3,9 +3,9 @@ fitting
 =======
 
 Fit a volume (3D) or image (2D) with a fixed number of higher order Gaussian splats (see
-hogs.splats). `fit` returns the splats and the fit's statistics as a dict of arrays, with the
-`FitConfig` it used; `render` renders it. The dimension is that of the data; below, "voxel" also
-means pixel.
+hogs.splats). `fit` returns the splats (CUDA tensors) and the fit's statistics as a dict, with the
+`FitConfig` it used; `render` renders it, and `save` and `load` store it as a .npz file. The
+dimension is that of the data; below, "voxel" also means pixel.
 """
 
 import json
@@ -134,20 +134,21 @@ def relocate(params, opt, us, recs, decoders, config):
 
 
 def fit(u, spacing, config=FitConfig(), log=print, log_every=100):
-    """Fit splats to u (torch (nz, ny, nx) or (ny, nx), >= 0, on the GPU) with voxel `spacing` (mm,
-    one float per axis); return a dict of numpy arrays to save. See `fit_batch`."""
+    """Fit splats to u (CUDA tensor (nz, ny, nx) or (ny, nx), >= 0) with voxel `spacing` (mm, one
+    float per axis); return the fit as a dict. See `fit_batch`."""
     return fit_batch([u], [spacing], config, log, log_every)[0]
 
 
 def fit_batch(us, spacings, config=FitConfig(), log=print, log_every=100):
-    """Fit config.n_splats splats to each of the volumes or images us (torch tensors, all 2D or all
-    3D, >= 0, on one GPU; their shapes may differ) with voxel spacings `spacings` (mm, one float per
-    axis each), all at once; return a list with a dict of numpy arrays to save per image.
+    """Fit config.n_splats splats to each of the volumes or images us (CUDA tensors, all 2D or all
+    3D, >= 0; their shapes may differ) with voxel spacings `spacings` (mm, one float per axis each),
+    all at once; return a list with the fit of each image as a dict (see `save` to store it).
 
     The fits are independent: the loss is the sum of the images' losses and Adam's steps are
     per parameter. Each dict holds the splats, `means` (n, d), `frames` (n, d, d) and
-    `coefficients` (n, 10 in 3D, 6 in 2D), and `config` (as JSON), the fitting time and peak GPU
-    memory (reserved) of the whole batch, the metrics of `hogs.metrics.evaluate`, the fraction of
+    `coefficients` (n, 10 in 3D, 6 in 2D) as CUDA tensors, the grid's `shape` and `spacing`, the
+    rendering settings `order`, `truncate` and `box`, `config` (as JSON), the fitting time and peak
+    GPU memory (reserved) of the whole batch, the metrics of `hogs.metrics.evaluate`, the fraction of
     dead splats and the negative mass as a fraction of the positive one.
     """
     B, d = len(us), us[0].dim()
@@ -220,27 +221,25 @@ def fit_batch(us, spacings, config=FitConfig(), log=print, log_every=100):
         else:
             metrics = [evaluate(r, x) for r, x in zip(recs, us)]
 
-    np_ = lambda t: t.cpu().numpy()
-    means, frames, coef, spacings, negative, dead = map(np_, (means, frames, coef, spacings, negative, dead))
     config_json = json.dumps(asdict(config))
     return [dict(means=means[b * n:(b + 1) * n], frames=frames[b * n:(b + 1) * n], coefficients=coef[b * n:(b + 1) * n],
-                 order=config.order, truncate=config.truncate, box=box, shape=np.array(shapes[b]), spacing=spacings[b],
+                 order=config.order, truncate=config.truncate, box=box, shape=shapes[b], spacing=spacings[b].tolist(),
                  batch_size=B, time_s=fit_time, peak_mem_mib=peak_mem, **metrics[b], dead_fraction=float(dead[b]),
                  negative_fraction=float(negative[b]), config=config_json)
             for b in range(B)]
 
 
 @torch.no_grad()
-def render(splats, device, shape=None, spacing=None):
-    """u of a saved fit (see `fit`) on a voxel grid of `shape` and `spacing` (mm), by default those
+def render(splats, shape=None, spacing=None):
+    """u of a fit (see `fit`) on a voxel grid of `shape` and `spacing` (mm), by default those
     of the fitted volume."""
-    return render_batch([splats], device, None if shape is None else [shape],
+    return render_batch([splats], None if shape is None else [shape],
                         None if spacing is None else [spacing])[0]
 
 
 @torch.no_grad()
-def render_batch(fits, device, shapes=None, spacings=None):
-    """u of several saved fits (see `fit_batch`) at once, on grids of `shapes` and `spacings` (mm),
+def render_batch(fits, shapes=None, spacings=None):
+    """u of several fits (see `fit_batch`) at once, on grids of `shapes` and `spacings` (mm),
     by default those of the fitted volumes; a list of tensors. The fits must share their order,
     truncation and box setting (e.g. come from one `fit_batch`)."""
     settings = {(int(f["order"]), float(f["truncate"]), bool(f["box"])) for f in fits}
@@ -248,10 +247,20 @@ def render_batch(fits, device, shapes=None, spacings=None):
         raise ValueError(f"the fits differ in (order, truncate, box): {settings}")
     order, truncate, box = settings.pop()
     shapes = [tuple(int(n) for n in (f["shape"] if shapes is None else shapes[b])) for b, f in enumerate(fits)]
-    spacings = torch.stack([torch.as_tensor(np.asarray(f["spacing"] if spacings is None else spacings[b]),
-                                            dtype=torch.float32) for b, f in enumerate(fits)]).to(device)
-    means, frames, coef = (torch.as_tensor(np.concatenate([np.asarray(f[k]) for f in fits]), device=device)
-                           for k in ("means", "frames", "coefficients"))
-    batch = torch.cat([torch.full((len(f["means"]),), b, device=device) for b, f in enumerate(fits)])
+    spacings = torch.stack([torch.as_tensor(f["spacing"] if spacings is None else spacings[b], dtype=torch.float32,
+                                            device="cuda") for b, f in enumerate(fits)])
+    means, frames, coef = (torch.cat([f[k] for f in fits]) for k in ("means", "frames", "coefficients"))
+    batch = torch.cat([torch.full((len(f["means"]),), b, device="cuda") for b, f in enumerate(fits)])
     flat = voxelize_batch(means, frames, coef, batch, shapes, spacings, box=box, truncate=truncate, order=order)
     return unflatten(flat.clamp_min_(0), shapes)
+
+
+def save(path, fit):
+    """Save a fit (see `fit`), or any dict of tensors, arrays and scalars, as a .npz file."""
+    np.savez_compressed(path, **{k: v.cpu().numpy() if torch.is_tensor(v) else v for k, v in fit.items()})
+
+
+def load(path):
+    """A fit saved with `save`: its arrays as CUDA tensors, its scalars as Python numbers or strings."""
+    with np.load(path) as f:
+        return {k: v.item() if v.ndim == 0 else torch.from_numpy(v).cuda() for k, v in f.items()}

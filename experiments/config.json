@@ -1,6 +1,5 @@
 {
     "defaults": {
-        "device": "cuda",
         "refit": false,
         "orders": [0, 1, 2],
         "n_splats": [2, 4, 8, 16],

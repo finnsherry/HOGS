@@ -1,10 +1,6 @@
 # 🐷 HOGS 🐷
 This repository contains code for higher order Gaussian splatting (HOGS) of 2D images and 3D volumes, as described in [[1]](#1). The results of [[1]](#1) can be reproduced with the `2D_MNIST.ipynb` and `3D_Pancreas-CT.ipynb` notebooks in the `experiments` directory.
 
-A higher order Gaussian splat with mean $p$ and frame $A$ (covariance $AA^\top$) is a Gaussian times a quadratic polynomial in Hermite form,
-$$f(x) = \Big(c + b^\top y + \sum_{jk} H_{jk}(y_j y_k - \delta_{jk})\Big) e^{-|y|^2/2}, \qquad y = A^{-1}(x - p),$$
-with coefficients $(c, b, H)$: 10 in 3D, 6 in 2D. A volume (or image) is modelled as the sum of its splats, clamped at 0, and the splats are fitted directly on the voxel (or pixel) grid.
-
 ## Installation
 The core functionality requires a CUDA GPU, since the voxelizer is written in Triton, and (in brackets the versions that we used):
 * `python` (3.14.4)
@@ -27,12 +23,12 @@ or `pip install -e ".[experiments]"` to include the dependencies of the experime
 import torch
 import hogs
 
-u = ...                                          # nonnegative volume (nz, ny, nx) or image (ny, nx), torch tensor on the GPU
+u = ...                           # nonnegative volume (nz, ny, nx) or image (ny, nx), torch tensor on the GPU
 config = hogs.FitConfig(n_splats=20000, order=2)
 splats = hogs.fit(u, spacing=(1.0, 1.0, 1.0), config=config)
 rec = hogs.render(splats)
 print(hogs.evaluate(rec, u))
-hogs.save("splats.npz", splats)                  # and hogs.load("splats.npz") to get them back on the GPU
+hogs.save("splats.npz", splats)   # and hogs.load("splats.npz") to get them back on the GPU
 ```
 
 | Function | Description |
@@ -46,8 +42,6 @@ hogs.save("splats.npz", splats)                  # and hogs.load("splats.npz") t
 | `hogs.evaluate(rec, u)` | RMSE, PSNR and SSIM of a reconstruction. |
 
 All tensors are expected on the (default) CUDA device. Coordinates are in mm and ordered (z, y, x), or (y, x) in 2D, like the arrays, with the grid's corner at the origin.
-
-The tests (which need a GPU) are run with `python tests/test_hogs.py`.
 
 ## Data
 The 2D experiments use the MNIST test digits [[2]](#2). MNIST no longer seems to be available from http://yann.lecun.com/exdb/mnist/, but can be found on mirrors such as https://www.kaggle.com/datasets/hojjatk/mnist-dataset. Put `t10k-images-idx3-ubyte.gz` in `experiments/dataset/MNIST` and convert it with the `preprocess.py` script there.

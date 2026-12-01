@@ -4,26 +4,7 @@
         "orders": [0, 1, 2],
         "n_splats": [2, 4, 8, 16],
         "n_examples": 4,
-        "fit": {
-            "truncate": 3.5,
-            "edge_weight": 1.0,
-            "sigma_init": 0.65,
-            "sigma_min": 0.2,
-            "sigma_max": 20.0,
-            "point_sample": false,
-            "coefficient_iters": 200,
-            "iters": 1500,
-            "lr_means": 1.0,
-            "lr_scales": 0.08,
-            "lr_rotations": 0.3,
-            "lr_coefficients": 0.015,
-            "lr_final": 0.3,
-            "relocate_every": 100,
-            "relocate_until": 1000,
-            "relocate_max": 0.05,
-            "dead_threshold": 0.01,
-            "negative_weight": 0.01
-        }
+        "fit": {}
     },
     "2D_MNIST": {
         "dataset": "MNIST",

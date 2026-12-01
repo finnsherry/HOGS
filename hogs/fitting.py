@@ -11,43 +11,38 @@ dimension is that of the data; below, "voxel" also means pixel.
 import json
 import math
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 
 import numpy as np
 import torch
 
-from hogs.metrics import evaluate, evaluate_batch
-from hogs.splats import Decoder, fields, join_raw, order_mask, split_raw
-from hogs.voxelizer import unflatten, voxelize, voxelize_batch
-
-
-def option(default, help):
-    return field(default=default, metadata={"help": help})
+from hogs.splats import Decoder, n_coefficients
+from hogs.voxelizer import unflatten, voxelize_batch
 
 
 @dataclass(frozen=True)
 class FitConfig:
     """The fitting parameters, see the module docstring."""
-    n_splats: int = option(20000, "number of splats")
-    order: int = option(2, "degree of the polynomial (0, 1 or 2)")
-    truncate: float = option(3.5, "cut-off, in Mahalanobis distance")
-    edge_weight: float = option(1.0, "weight of |grad u| in the placement")
-    sigma_init: float = option(0.65, "in units of the nearest-neighbour distance")
-    sigma_min: float = option(0.2, "mm")
-    sigma_max: float = option(20.0, "mm")
-    point_sample: bool = option(False, "compare at voxel centres, not box means")
-    coefficient_iters: int = option(200, "iterations fitting the coefficients alone")
-    iters: int = option(1500, "iterations fitting all parameters")
-    lr_means: float = option(1.0, "Adam lr of the means, in voxels")
-    lr_scales: float = option(0.08, "Adam lr of the raw (pre-sigmoid) scales")
-    lr_rotations: float = option(0.3, "Adam lr of the raw rotations (quaternions in 3D, complex numbers in 2D)")
-    lr_coefficients: float = option(0.015, "Adam lr of the coefficients")
-    lr_final: float = option(0.3, "final lr as a fraction of the initial")
-    relocate_every: int = option(100, "iterations between relocations")
-    relocate_until: int = option(1000, "last iteration that relocates")
-    relocate_max: float = option(0.05, "max fraction of the splats moved at once (at least 1)")
-    dead_threshold: float = option(0.01, "|coefficients| below which a splat is dead")
-    negative_weight: float = option(0.01, "weight of the squared negative part of the sum where u = 0")
+    n_splats: int = 20000           # number of splats
+    order: int = 2                  # degree of the polynomial (0, 1 or 2)
+    truncate: float = 3.5           # cut-off, in Mahalanobis distance
+    edge_weight: float = 1.0        # weight of |grad u| in the placement
+    sigma_init: float = 0.65        # in units of the nearest-neighbour distance
+    sigma_min: float = 0.2          # mm
+    sigma_max: float = 20.0         # mm
+    point_sample: bool = False      # compare at voxel centres, not box means
+    coefficient_iters: int = 200    # iterations fitting the coefficients alone
+    iters: int = 1500               # iterations fitting all parameters
+    lr_means: float = 1.0           # Adam lr of the means, in voxels
+    lr_scales: float = 0.08         # Adam lr of the raw (pre-sigmoid) scales
+    lr_rotations: float = 0.3       # Adam lr of the raw rotations (quaternions in 3D, complex numbers in 2D)
+    lr_coefficients: float = 0.015  # Adam lr of the coefficients
+    lr_final: float = 0.3           # final lr as a fraction of the initial
+    relocate_every: int = 100       # iterations between relocations
+    relocate_until: int = 1000      # last iteration that relocates
+    relocate_max: float = 0.05      # max fraction of the splats moved at once (at least 1)
+    dead_threshold: float = 0.01    # |coefficients| below which a splat is dead
+    negative_weight: float = 0.01   # weight of the squared negative part of the sum where u = 0
 
 
 def systematic_sample(w, n):
@@ -67,26 +62,26 @@ def knn_distance(x, k=3, chunk=2048):
                       for i in range(0, len(x), chunk)])
 
 
-def init_raw(u, decoder, n, edge_weight, sigma_init):
-    """Deterministic raw parameters for n splats placed by systematic sampling."""
+def init_params(u, spacing, decoder, n, edge_weight, sigma_init):
+    """Deterministic raw parameters (a dict, see `Decoder`) for n splats placed by systematic
+    sampling on u, with voxel `spacing` (mm)."""
     grad = torch.stack(torch.gradient(u), -1).norm(dim=-1)
     w = u / u.mean() + edge_weight * grad / grad.mean().clamp_min(1e-12)
     idx = systematic_sample(w, n)
     # A voxel is drawn twice only if it holds more than 1/n of the total weight.
     vox = torch.stack(torch.unravel_index(idx, u.shape), -1).float() + 0.5
-    sigma = sigma_init * knn_distance(vox * decoder.spacing)
+    sigma = sigma_init * knn_distance(vox * spacing)
     # A lattice of isotropic Gaussians with sigma = sigma_init * spacing sums to
     # c (2 pi)^(d/2) sigma_init^d, independent of the spacing.
     d = u.dim()
     c = u.reshape(-1)[idx] / ((2 * math.pi * sigma_init ** 2) ** (d / 2))
 
-    raw = torch.zeros(n, sum(fields(d).values()), device=u.device)
-    p = split_raw(raw, d)
-    p["means"][:] = vox
-    p["scales"][:] = decoder.raw_scale(sigma)[:, None]
-    p["rotations"][:, 0] = 1.0
-    p["coefficients"][:, 0] = c
-    return raw
+    rotations = torch.zeros(n, {2: 2, 3: 4}[d], device=u.device)
+    rotations[:, 0] = 1.0
+    coefficients = torch.zeros(n, n_coefficients(d), device=u.device)
+    coefficients[:, 0] = c
+    return dict(means=vox, scales=decoder.raw_scale(sigma)[:, None].repeat(1, d), rotations=rotations,
+                coefficients=coefficients)
 
 
 def error(rec, u, body, negative_weight):
@@ -96,16 +91,17 @@ def error(rec, u, body, negative_weight):
 
 
 @torch.no_grad()
-def relocate(params, opt, us, recs, decoders, config):
+def relocate(params, opt, us, recs, spacings, decoder, config):
     """Move dead splats to where |residual| is largest, per image; return how many were moved.
 
-    The splats are those of the images us (with their renders recs and decoders), n = N / len(us)
+    The splats are those of the images us (with their renders recs and spacings), n = N / len(us)
     consecutive ones per image."""
     n = len(params["means"]) // len(us)
+    coefs = decoder.coefficients(params)
     moved = []
-    for b, (u, rec, decoder) in enumerate(zip(us, recs, decoders)):
+    for b, (u, rec, spacing) in enumerate(zip(us, recs, spacings)):
         rows = slice(b * n, (b + 1) * n)
-        coef = params["coefficients"][rows] * order_mask(config.order, u.dim(), u.device)
+        coef = coefs[rows]
         dead = (coef.norm(dim=-1) < config.dead_threshold).nonzero()[:, 0][:max(1, int(config.relocate_max * n))]
         if len(dead) == 0:
             continue
@@ -113,7 +109,7 @@ def relocate(params, opt, us, recs, decoders, config):
         idx = torch.unique(systematic_sample(r.abs(), len(dead)))
         dead = dead[:len(idx)] + b * n
         params["means"][dead] = torch.stack(torch.unravel_index(idx, u.shape), -1).float() + 0.5
-        params["scales"][dead] = decoder.raw_scale(decoder.spacing.max())
+        params["scales"][dead] = decoder.raw_scale(spacing.max())
         params["rotations"][dead] = 0
         params["rotations"][dead, 0] = 1.0
         params["coefficients"][dead] = 0
@@ -147,9 +143,8 @@ def fit_batch(us, spacings, config=FitConfig(), log=print, log_every=100):
     The fits are independent: the loss is the sum of the images' losses and Adam's steps are
     per parameter. Each dict holds the splats, `means` (n, d), `frames` (n, d, d) and
     `coefficients` (n, 10 in 3D, 6 in 2D) as CUDA tensors, the grid's `shape` and `spacing`, the
-    rendering settings `order`, `truncate` and `box`, `config` (as JSON), the fitting time and peak
-    GPU memory (reserved) of the whole batch, the metrics of `hogs.metrics.evaluate`, the fraction of
-    dead splats and the negative mass as a fraction of the positive one.
+    rendering settings `order`, `truncate` and `box`, `config` (as JSON), and the fitting time and
+    peak GPU memory (reserved) of the whole batch.
     """
     B, d = len(us), us[0].dim()
     device = us[0].device
@@ -165,67 +160,47 @@ def fit_batch(us, spacings, config=FitConfig(), log=print, log_every=100):
     shape_table = torch.tensor(shapes, device=device)
     n = config.n_splats
     batch = torch.arange(B, device=device).repeat_interleave(n)
-    decoders = [Decoder(s, config.sigma_min, config.sigma_max, config.order) for s in spacings]
     decoder = Decoder(spacings[batch], config.sigma_min, config.sigma_max, config.order)
     box = not config.point_sample
     u = torch.cat([x.reshape(-1) for x in us])
     body = u > 0
     weight = torch.cat([torch.full((x.numel(),), 1 / x.numel(), device=device) for x in us])
 
-    raw = torch.cat([init_raw(x, dec, n, config.edge_weight, config.sigma_init) for x, dec in zip(us, decoders)])
-    params = {k: p.clone().requires_grad_() for k, p in split_raw(raw, d).items()}
-    lrs = dict(means=config.lr_means, scales=config.lr_scales, rotations=config.lr_rotations,
-               coefficients=config.lr_coefficients)
-
-    def render_params(params):
-        return voxelize_batch(*decoder(join_raw(params)), batch, shape_table, spacings, box=box,
-                              truncate=config.truncate, order=config.order)
+    inits = [init_params(x, s, decoder, n, config.edge_weight, config.sigma_init) for x, s in zip(us, spacings)]
+    params = {k: torch.cat([p[k] for p in inits]).requires_grad_() for k in inits[0]}
 
     def run(trainable, iters, stage, relocating):
-        opt = torch.optim.Adam([{"params": [params[k]], "lr": lrs[k]} for k in trainable])
+        opt = torch.optim.Adam([{"params": [params[k]], "lr": getattr(config, f"lr_{k}")} for k in trainable])
         sched = torch.optim.lr_scheduler.ExponentialLR(opt, gamma=config.lr_final ** (1 / max(iters, 1)))
         t0, moved = time.time(), 0
         for it in range(1, iters + 1):
-            rec = render_params(params)
+            rec = voxelize_batch(*decoder(params), batch, shape_table, spacings, box=box, truncate=config.truncate,
+                                 order=config.order)
             loss = (weight * error(rec, u, body, config.negative_weight).square()).sum()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
             sched.step()
             if relocating and it % config.relocate_every == 0 and it <= config.relocate_until:
-                moved += relocate(params, opt, us, unflatten(rec.detach(), shapes), decoders, config)
+                moved += relocate(params, opt, us, unflatten(rec.detach(), shapes), spacings, decoder, config)
             if log is not None and (it % log_every == 0 or it == iters):
-                log(f"  {stage} {it:5d}/{iters}  RMSE {(loss.item() / B) ** 0.5:.4g}  "
+                log(f"  {stage:12} {it:5d}/{iters}  RMSE {(loss.item() / B) ** 0.5:.4g}  "
                     f"relocated {moved:6d}  ({(time.time() - t0) / it:.2f} s/it)")
-        return moved
 
     run(["coefficients"], config.coefficient_iters, "coefficients", relocating=False)
-    run(list(params), config.iters, "all         ", relocating=True)
+    run(list(params), config.iters, "all", relocating=True)
 
     with torch.no_grad():
-        means, frames, coef = decoder(join_raw(params))
-        rec = render_params(params)
+        means, frames, coef = decoder(params)
         torch.cuda.synchronize(device)
         fit_time = time.time() - t0
         peak_mem = torch.cuda.max_memory_reserved(device) / 2 ** 20
 
-        # Per image, computed for the whole batch at once.
-        image = torch.arange(B, device=device).repeat_interleave(shape_table.prod(1))
-        mass = lambda x: torch.zeros(B, device=device).index_add_(0, image, x)
-        negative = mass(-rec.clamp(max=0)) / mass(rec.clamp(min=0))
-        dead = (coef.norm(dim=-1) < config.dead_threshold).float().reshape(B, n).mean(1)
-        recs = unflatten(rec.clamp_(min=0), shapes)
-        if len(set(shapes)) == 1 and u.numel() <= 2 ** 24:
-            metrics = evaluate_batch(torch.stack(recs), torch.stack(us))
-            metrics = [{k: float(v[b]) for k, v in metrics.items()} for b in range(B)]
-        else:
-            metrics = [evaluate(r, x) for r, x in zip(recs, us)]
-
     config_json = json.dumps(asdict(config))
-    return [dict(means=means[b * n:(b + 1) * n], frames=frames[b * n:(b + 1) * n], coefficients=coef[b * n:(b + 1) * n],
-                 order=config.order, truncate=config.truncate, box=box, shape=shapes[b], spacing=spacings[b].tolist(),
-                 batch_size=B, time_s=fit_time, peak_mem_mib=peak_mem, **metrics[b], dead_fraction=float(dead[b]),
-                 negative_fraction=float(negative[b]), config=config_json)
+    return [dict(means=means[b * n:(b + 1) * n], frames=frames[b * n:(b + 1) * n],
+                 coefficients=coef[b * n:(b + 1) * n], order=config.order, truncate=config.truncate, box=box,
+                 shape=shapes[b], spacing=spacings[b].tolist(), time_s=fit_time, peak_mem_mib=peak_mem,
+                 config=config_json)
             for b in range(B)]
 
 

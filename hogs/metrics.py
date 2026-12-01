@@ -18,7 +18,7 @@ def _ssim_map(x, y, data_range, window, sigma):
     g = torch.exp(-0.5 * (torch.arange(-r, r + 1, device=x.device, dtype=x.dtype) / sigma) ** 2)
     g = g / g.sum()
     v = torch.stack([x, y, x * x, y * y, x * y], 1).reshape(1, 5 * B, *x.shape[1:])
-    conv = {2: F.conv2d, 3: F.conv3d}[d]
+    conv = F.conv2d if d == 2 else F.conv3d
     for dim in range(d):
         shape = [5 * B, 1] + [1] * d
         shape[2 + dim] = window
@@ -30,30 +30,21 @@ def _ssim_map(x, y, data_range, window, sigma):
     return (2 * mx * my + c1) * (2 * sxy + c2) / ((mx * mx + my * my + c1) * (sxx + syy + c2))
 
 
-def ssim3d(x, y, data_range, window=7, sigma=1.5, chunk=None, mask=None):
-    """Mean SSIM of x and y (3D, or 2D) with a Gaussian window (in voxels), over the valid region (and
-    within `mask`, a bool tensor like x, if given: the mean of the SSIM map over the masked voxels).
-
-    With `chunk`, the SSIM map is computed in slabs of `chunk` slices, to save memory.
-    """
+def ssim(x, y, data_range, window=7, sigma=1.5, mask=None, chunk=16):
+    """Mean SSIM of x and y (3D, or 2D) with a Gaussian window (in voxels), over the valid region and
+    within `mask` (a bool tensor like x) if given: the mean of the SSIM map over the masked voxels.
+    The SSIM map is computed in slabs of `chunk` slices, to save memory."""
     r = window // 2
-    if chunk is not None:
-        total, count = 0.0, 0
-        for z in range(0, x.shape[0] - 2 * r, chunk):
-            n = min(chunk, x.shape[0] - 2 * r - z)
-            sl = slice(z, z + n + 2 * r)
-            if mask is None:
-                total += ssim3d(x[sl], y[sl], data_range, window, sigma).item() * n
-                count += n
-            else:
-                m = mask[sl][(slice(r, -r),) * x.dim()]
-                k = m.sum().item()
-                if k:
-                    total += ssim3d(x[sl], y[sl], data_range, window, sigma, mask=mask[sl]).item() * k
-                    count += k
-        return total / count
-    ssim = _ssim_map(x[None], y[None], data_range, window, sigma)[0]
-    return ssim.mean() if mask is None else ssim[mask[(slice(r, -r),) * x.dim()]].mean()
+    inner = (slice(r, -r),) * x.dim()
+    if mask is None:
+        mask = torch.ones_like(x, dtype=torch.bool)
+    total, count = 0.0, 0
+    for z in range(0, x.shape[0] - 2 * r, chunk):
+        sl = slice(z, z + chunk + 2 * r)
+        m = mask[sl][inner]
+        total += _ssim_map(x[sl][None], y[sl][None], data_range, window, sigma)[0][m].sum().item()
+        count += m.sum().item()
+    return total / count
 
 
 @torch.no_grad()
@@ -64,7 +55,7 @@ def evaluate(rec, u, mask=None):
     err = (rec - u).pow(2)
     rmse = (err.mean() if mask is None else err[mask].mean()).sqrt().item()
     return dict(rmse=rmse, psnr_db=20 * math.log10(data_range / rmse),
-                ssim=ssim3d(rec, u, data_range, chunk=16, mask=mask))
+                ssim=ssim(rec, u, data_range, mask=mask))
 
 
 @torch.no_grad()
@@ -74,6 +65,6 @@ def evaluate_batch(recs, us):
     computed at once, so for large volumes use `evaluate`, which computes them in slabs."""
     data_range = us.flatten(1).max(1).values
     rmse = (recs - us).pow(2).flatten(1).mean(1).sqrt()
-    ssim = _ssim_map(recs, us, data_range, 7, 1.5).flatten(1).mean(1)
+    ssim_ = _ssim_map(recs, us, data_range, 7, 1.5).flatten(1).mean(1)
     return {k: v.cpu().numpy() for k, v in dict(rmse=rmse, psnr_db=20 * torch.log10(data_range / rmse),
-                                                    ssim=ssim).items()}
+                                                    ssim=ssim_).items()}

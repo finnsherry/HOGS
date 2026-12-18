@@ -10,8 +10,7 @@ requires-python = ">=3.10"
 dependencies = ["numpy", "torch", "triton"]
 
 [project.optional-dependencies]
-experiments = ["jupyter", "matplotlib"]
-test = ["pytest"]
+experiments = ["jupyter", "matplotlib", "pydicom", "scipy"]
 
 [tool.setuptools.packages.find]
 include = ["hogs*"]

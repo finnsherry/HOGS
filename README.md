@@ -11,6 +11,7 @@ The core functionality requires a CUDA GPU, since the voxelizer is written in Tr
 To reproduce the experiments, one additionally needs:
 * `jupyter` (1.1.1)
 * `matplotlib` (3.11.2)
+* `scipy` (1.18.0) and `pydicom`, to preprocess Pancreas-CT
 
 Install the package into your Python environment by running, in the root directory of this repository,
 ```
@@ -46,7 +47,7 @@ All tensors are expected on the (default) CUDA device. Coordinates are in mm and
 ## Data
 The 2D experiments use the MNIST test digits [[2]](#2). MNIST no longer seems to be available from http://yann.lecun.com/exdb/mnist/, but can be found on mirrors such as https://www.kaggle.com/datasets/hojjatk/mnist-dataset. Put `t10k-images-idx3-ubyte.gz` in `experiments/dataset/MNIST` and convert it with the `preprocess.py` script there.
 
-The 3D experiments use the Pancreas-CT dataset [[3]](#3) from The Cancer Imaging Archive, which can be downloaded with the `.tcia` manifest in `experiments/dataset/Pancreas-CT`  using the `tcia-data-retriever` Python package and converted with the `preprocess.py` script there.
+The 3D experiments use the Pancreas-CT dataset [[3]](#3) from The Cancer Imaging Archive, which can be downloaded with the `.tcia` manifest in `experiments/dataset/Pancreas-CT`  using the `tcia-data-retriever` Python package and converted with the `preprocess.py` script there, which also computes the body masks used to remove the patient table.
 
 The coarse versions of both datasets are made with `experiments/downsample.py`.
 

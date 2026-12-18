@@ -16,7 +16,8 @@ and 4).
 
 If dataset/<dataset>/masks/<name>.npz exist, each array is first masked with them (`mask`, bool,
 same shape), unless --no-mask is given: everything outside is set to the dataset's `fill` value
-(for Pancreas-CT, air, so the table and everything else outside the body is removed).
+(for Pancreas-CT, air, so the table and everything else outside the body is removed; the masks
+are made by dataset/Pancreas-CT/preprocess.py).
 
 Run from anywhere, e.g. `python experiments/downsample.py MNIST --factor 2`.
 """

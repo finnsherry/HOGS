@@ -35,9 +35,9 @@ hogs.save("splats.npz", splats)   # and hogs.load("splats.npz") to get them back
 | Function | Description |
 | -------- | ----------- |
 | `hogs.fit(u, spacing, config)` | Fit splats to a nonnegative volume or image `u` with voxel `spacing` (mm, one value per axis); the dimension is taken from `u`. Returns the splats (`means`, `frames`, `coefficients`, as CUDA tensors) and fit statistics as a dict. |
-| `hogs.fit_batch(us, spacings, config)` | Fit a list of volumes or images (all 2D or all 3D, shapes and spacings may differ) at once, as independent fits; returns a list of results like `fit`. Much faster for many small images. |
+| `hogs.fit_batch(us, spacings, config)` | Fit a list of volumes or images (all 2D or all 3D, shapes and spacings may differ) at once, as independent fits; returns one dict like `fit`'s, with the splats, shapes and spacings stacked along a leading batch axis. Much faster for many small images. |
 | `hogs.FitConfig` | Fitting parameters: number of splats, polynomial `order` (0: plain Gaussians, 1 or 2), learning rates, relocation of dead splats, etc. |
-| `hogs.render(splats)` | Render a fit on a voxel grid, by default the one it was fitted on. `hogs.render_batch` renders a list of fits at once. |
+| `hogs.render(splats)` | Render a fit on a voxel grid, by default the one it was fitted on. `hogs.render_batch` renders a batch of fits from `fit_batch` at once. |
 | `hogs.voxelize(means, frames, coefficients, shape, spacing)` | Differentiable evaluation of a sum of splats on a voxel grid, optionally averaged over each voxel. `hogs.voxelize_batch` does the same for a batch of grids, with a grid index per splat. |
 | `hogs.save(path, splats)`, `hogs.load(path)` | Save a fit as a `.npz` file, and load it back (arrays as CUDA tensors). |
 | `hogs.evaluate(rec, u)` | RMSE, PSNR and SSIM of a reconstruction. |

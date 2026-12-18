@@ -4,7 +4,8 @@ fitting
 
 Fit a volume (3D) or image (2D) with a fixed number of higher order Gaussian splats (see
 hogs.splats). `fit` returns the splats (CUDA tensors) and the fit's statistics as a dict, with the
-`FitConfig` it used; `render` renders it, and `save` and `load` store it as a .npz file. The
+`FitConfig` it used; `render` renders it, and `save` and `load` store it as a .npz file. `fit_batch`
+and `render_batch` do the same for a batch of images, with the per-image entries stacked. The
 dimension is that of the data; below, "voxel" also means pixel.
 """
 
@@ -129,22 +130,28 @@ def relocate(params, opt, us, recs, spacings, decoder, config):
     return len(moved)
 
 
+PER_IMAGE = ("means", "frames", "coefficients", "shape", "spacing")   # stacked in a batch of fits
+
+
 def fit(u, spacing, config=FitConfig(), log=print, log_every=100):
     """Fit splats to u (CUDA tensor (nz, ny, nx) or (ny, nx), >= 0) with voxel `spacing` (mm, one
-    float per axis); return the fit as a dict. See `fit_batch`."""
-    return fit_batch([u], [spacing], config, log, log_every)[0]
+    float per axis); return the fit as a dict, like `fit_batch` but without the leading batch axis
+    (and with `shape` a tuple and `spacing` a list)."""
+    fits = fit_batch([u], [spacing], config, log, log_every)
+    return fits | {k: fits[k][0] for k in ("means", "frames", "coefficients")} | dict(
+        shape=tuple(fits["shape"][0].tolist()), spacing=fits["spacing"][0].tolist())
 
 
 def fit_batch(us, spacings, config=FitConfig(), log=print, log_every=100):
     """Fit config.n_splats splats to each of the volumes or images us (CUDA tensors, all 2D or all
     3D, >= 0; their shapes may differ) with voxel spacings `spacings` (mm, one float per axis each),
-    all at once; return a list with the fit of each image as a dict (see `save` to store it).
+    all at once; return the B fits as one dict (see `save` to store it).
 
     The fits are independent: the loss is the sum of the images' losses and Adam's steps are
-    per parameter. Each dict holds the splats, `means` (n, d), `frames` (n, d, d) and
-    `coefficients` (n, 10 in 3D, 6 in 2D) as CUDA tensors, the grid's `shape` and `spacing`, the
-    rendering settings `order`, `truncate` and `box`, `config` (as JSON), and the fitting time and
-    peak GPU memory (reserved) of the whole batch.
+    per parameter. The dict holds the splats, `means` (B, n, d), `frames` (B, n, d, d) and
+    `coefficients` (B, n, 10 in 3D, 6 in 2D), the grids' `shape` (B, d) and `spacing` (B, d), all
+    as CUDA tensors, the rendering settings `order`, `truncate` and `box`, `config` (as JSON), and
+    the fitting time and peak GPU memory (reserved) of the whole batch.
     """
     B, d = len(us), us[0].dim()
     device = us[0].device
@@ -196,38 +203,32 @@ def fit_batch(us, spacings, config=FitConfig(), log=print, log_every=100):
         fit_time = time.time() - t0
         peak_mem = torch.cuda.max_memory_reserved(device) / 2 ** 20
 
-    config_json = json.dumps(asdict(config))
-    return [dict(means=means[b * n:(b + 1) * n], frames=frames[b * n:(b + 1) * n],
-                 coefficients=coef[b * n:(b + 1) * n], order=config.order, truncate=config.truncate, box=box,
-                 shape=shapes[b], spacing=spacings[b].tolist(), time_s=fit_time, peak_mem_mib=peak_mem,
-                 config=config_json)
-            for b in range(B)]
+    return dict(means=means.unflatten(0, (B, n)), frames=frames.unflatten(0, (B, n)),
+                coefficients=coef.unflatten(0, (B, n)), shape=shape_table, spacing=spacings, order=config.order,
+                truncate=config.truncate, box=box, time_s=fit_time, peak_mem_mib=peak_mem,
+                config=json.dumps(asdict(config)))
 
 
 @torch.no_grad()
 def render(splats, shape=None, spacing=None):
     """u of a fit (see `fit`) on a voxel grid of `shape` and `spacing` (mm), by default those
     of the fitted volume."""
-    return render_batch([splats], None if shape is None else [shape],
-                        None if spacing is None else [spacing])[0]
+    fits = splats | {k: torch.as_tensor(splats[k], device="cuda")[None] for k in PER_IMAGE}
+    return render_batch(fits, None if shape is None else [shape], None if spacing is None else [spacing])[0]
 
 
 @torch.no_grad()
 def render_batch(fits, shapes=None, spacings=None):
-    """u of several fits (see `fit_batch`) at once, on grids of `shapes` and `spacings` (mm),
-    by default those of the fitted volumes; a list of tensors. The fits must share their order,
-    truncation and box setting (e.g. come from one `fit_batch`)."""
-    settings = {(int(f["order"]), float(f["truncate"]), bool(f["box"])) for f in fits}
-    if len(settings) != 1:
-        raise ValueError(f"the fits differ in (order, truncate, box): {settings}")
-    order, truncate, box = settings.pop()
-    shapes = [tuple(int(n) for n in (f["shape"] if shapes is None else shapes[b])) for b, f in enumerate(fits)]
-    spacings = torch.stack([torch.as_tensor(f["spacing"] if spacings is None else spacings[b], dtype=torch.float32,
-                                            device="cuda") for b, f in enumerate(fits)])
-    means, frames, coef = (torch.cat([f[k] for f in fits]) for k in ("means", "frames", "coefficients"))
-    batch = torch.cat([torch.full((len(f["means"]),), b, device="cuda") for b, f in enumerate(fits)])
-    flat = voxelize_batch(means, frames, coef, batch, shapes, spacings, box=box, truncate=truncate, order=order)
-    return unflatten(flat.clamp_min_(0), shapes)
+    """u of a batch of fits (see `fit_batch`) at once, on grids of `shapes` and `spacings` (mm,
+    (B, d) each), by default those of the fitted volumes; a list of B tensors."""
+    B, n = fits["means"].shape[:2]
+    shapes = torch.as_tensor(fits["shape"] if shapes is None else shapes, dtype=torch.long, device="cuda")
+    spacings = torch.as_tensor(fits["spacing"] if spacings is None else spacings, dtype=torch.float32,
+                               device="cuda")
+    batch = torch.arange(B, device="cuda").repeat_interleave(n)
+    flat = voxelize_batch(*(fits[k].flatten(0, 1) for k in ("means", "frames", "coefficients")), batch, shapes,
+                          spacings, box=bool(fits["box"]), truncate=float(fits["truncate"]), order=int(fits["order"]))
+    return unflatten(flat.clamp_min_(0), [tuple(s) for s in shapes.tolist()])
 
 
 def save(path, fit):
